@@ -1,0 +1,396 @@
+--- a/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsListPanelComponent.swift
++++ b/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsListPanelComponent.swift
+@@ -29,11 +29,57 @@
+     }
+ }
+ 
++final class ClassicStarsPan: UIPanGestureRecognizer, UIGestureRecognizerDelegate {
++    let badge = UILabel()
++    var commit: (() -> Void)?
++    var russian = false
++    var restoring = false
++    var color = UIColor.systemBlue
++    init() {
++        super.init(target: nil, action: nil)
++        self.addTarget(self, action: #selector(self.moveRow))
++        self.delegate = self
++        self.maximumNumberOfTouches = 1
++        badge.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
++        badge.textAlignment = .center
++        badge.textColor = .white
++        badge.layer.cornerRadius = 11
++        badge.clipsToBounds = true
++    }
++    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
++        let v = velocity(in: view)
++        return -v.x > abs(v.y) * 1.4
++    }
++    @objc private func moveRow() {
++        guard let row = view, let parent = row.superview else { return }
++        let distance = min(112, max(0, -translation(in: parent).x))
++        if state == .began || state == .changed {
++            badge.text = restoring ? (russian ? "Вернуть" : "Restore") : (russian ? "Скрыть" : "Hide")
++            badge.backgroundColor = color
++            badge.alpha = distance >= 76 ? 1 : 0.65
++            row.transform = .identity
++            badge.frame = CGRect(x: row.frame.maxX - distance, y: row.frame.minY + 5, width: max(0, distance - 5), height: row.frame.height - 10)
++            parent.addSubview(badge)
++            row.transform = CGAffineTransform(translationX: -distance, y: 0)
++        } else {
++            badge.removeFromSuperview()
++            if state == .ended && distance >= 76 {
++                row.transform = .identity
++                UIImpactFeedbackGenerator(style: .light).impactOccurred()
++                commit?()
++            } else {
++                UIView.animate(withDuration: 0.18) { row.transform = .identity }
++            }
++        }
++    }
++}
++
+ final class StarsTransactionsListPanelComponent: Component {
+     typealias EnvironmentType = StarsTransactionsPanelEnvironment
+         
+     let context: AccountContext
+     let transactionsContext: StarsTransactionsContext
++    let hiddenOnly: Bool
+     let isAccount: Bool
+     let action: (StarsContext.State.Transaction) -> Void
+ 
+@@ -41,16 +87,18 @@
+         context: AccountContext,
+         transactionsContext: StarsTransactionsContext,
+         isAccount: Bool,
++        hiddenOnly: Bool = false,
+         action: @escaping (StarsContext.State.Transaction) -> Void
+     ) {
+         self.context = context
+         self.transactionsContext = transactionsContext
+         self.isAccount = isAccount
++        self.hiddenOnly = hiddenOnly
+         self.action = action
+     }
+     
+     static func ==(lhs: StarsTransactionsListPanelComponent, rhs: StarsTransactionsListPanelComponent) -> Bool {
+-        if lhs.context !== rhs.context {
++        if lhs.hiddenOnly != rhs.hiddenOnly || lhs.context !== rhs.context {
+             return false
+         }
+         if lhs.isAccount != rhs.isAccount {
+@@ -129,8 +177,21 @@
+         private var itemLayout: ItemLayout?
+         
+         private var items: [StarsContext.State.Transaction] = []
++        private var unfiltered: [StarsContext.State.Transaction] = []
++        private var hiddenIds = Set<String>()
++        private var storageKey = ""
++        private var observer: NSObjectProtocol?
++        private let placeholder = UILabel()
++        private func refreshItems() {
++            guard let component, component.isAccount else {
++                self.items = unfiltered
++                return
++            }
++            self.items = unfiltered.filter { hiddenIds.contains($0.extendedId) == component.hiddenOnly }
++        }
+         private var itemsDisposable: Disposable?
+         private var currentLoadMoreId: String?
++        private var moreExpensesAvailable = true
+         
+         override init(frame: CGRect) {
+             self.scrollView = ScrollViewImpl()
+@@ -163,6 +224,7 @@
+         
+         deinit {
+             self.itemsDisposable?.dispose()
++            if let observer { NotificationCenter.default.removeObserver(observer) }
+         }
+         
+         func scrollToTop() -> Bool {
+@@ -537,6 +599,22 @@
+                                 transition.animateAlpha(view: itemComponentView, from: 0.0, to: 1.0)
+                             }
+                             self.scrollView.addSubview(itemComponentView)
++                            if component.isAccount && (component.hiddenOnly || (item.count.amount < StarsAmount.zero && !item.flags.contains(.isLocal) && !item.id.isEmpty)) {
++                                let pan = ClassicStarsPan()
++                                pan.restoring = component.hiddenOnly
++                                pan.russian = environment.strings.baseLanguageCode.hasPrefix("ru")
++                                pan.color = environment.theme.list.itemAccentColor
++                                let key = self.storageKey
++                                let identifier = item.extendedId
++                                let restore = component.hiddenOnly
++                                pan.commit = {
++                                    var ids = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
++                                    if restore { ids.remove(identifier) } else { ids.insert(identifier) }
++                                    UserDefaults.standard.set(Array(ids), forKey: key)
++                                    NotificationCenter.default.post(name: Notification.Name("ClassicStarsChanged"), object: nil)
++                                }
++                                itemComponentView.addGestureRecognizer(pan)
++                            }
+                         }
+                         itemTransition.setFrame(view: itemComponentView, frame: itemFrame)
+                     }
+@@ -569,8 +647,8 @@
+             
+             let bottomOffset = self.environment?.externalBottomOffset ?? max(0.0, self.scrollView.contentSize.height - self.scrollView.contentOffset.y - self.scrollView.frame.height)
+             let loadMore = bottomOffset < 100.0
+-            if environment.isCurrent, loadMore {
+-                let lastId = self.items.last?.extendedId
++            if environment.isCurrent, loadMore, !component.hiddenOnly || (self.moreExpensesAvailable && self.items.count < self.hiddenIds.count) {
++                let lastId = self.unfiltered.last?.extendedId
+                 if lastId != self.currentLoadMoreId || lastId == nil {
+                     self.currentLoadMoreId = lastId
+                     component.transactionsContext.loadMore()
+@@ -588,6 +666,16 @@
+             self.component = component
+             
+             if self.itemsDisposable == nil {
++                if component.isAccount {
++                    self.storageKey = "Classic.hiddenStarExpenses." + String(component.context.account.peerId.toInt64())
++                    self.hiddenIds = Set(UserDefaults.standard.stringArray(forKey: self.storageKey) ?? [])
++                    self.observer = NotificationCenter.default.addObserver(forName: Notification.Name("ClassicStarsChanged"), object: nil, queue: .main) { [weak self, weak state] _ in
++                        guard let self else { return }
++                        self.hiddenIds = Set(UserDefaults.standard.stringArray(forKey: self.storageKey) ?? [])
++                        self.refreshItems()
++                        state?.updated(transition: .easeInOut(duration: 0.2))
++                    }
++                }
+                 self.itemsDisposable = (component.transactionsContext.state
+                 |> deliverOnMainQueue).start(next: { [weak self, weak state] status in
+                     guard let self else {
+@@ -606,7 +694,9 @@
+                         }
+                     }
+                     
+-                    self.items = filteredItems
++                    self.moreExpensesAvailable = status.canLoadMore || status.isLoading
++                    self.unfiltered = filteredItems
++                    self.refreshItems()
+                     if !status.isLoading {
+                         self.currentLoadMoreId = nil
+                     }
+@@ -668,6 +758,16 @@
+                 itemCount: self.items.count
+             )
+             self.itemLayout = itemLayout
++            if component.hiddenOnly {
++                let ru = environment.strings.baseLanguageCode.hasPrefix("ru")
++                placeholder.text = hiddenIds.isEmpty || !moreExpensesAvailable ? (ru ? "Нет скрытых расходов" : "No hidden expenses") : (ru ? "Поиск скрытых расходов…" : "Looking for hidden expenses…")
++                placeholder.textColor = environment.theme.list.itemSecondaryTextColor
++                placeholder.font = Font.regular(15)
++                placeholder.textAlignment = .center
++                placeholder.frame = CGRect(x: 0, y: 20, width: availableSize.width, height: 44)
++                placeholder.isHidden = !items.isEmpty
++                self.addSubview(placeholder)
++            }
+             
+             self.ignoreScrolling = true
+             let contentOffset = self.scrollView.bounds.minY
+--- a/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsPanelContainerComponent.swift
++++ b/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsPanelContainerComponent.swift
+@@ -305,7 +305,7 @@
+                 let itemHorizontalSpace = availableSize.width / CGFloat(component.items.count)
+                 let itemX: CGFloat
+                 if component.items.count == 1 {
+-                    itemX = 37.0
++                    itemX = item.id == AnyHashable("hidden") ? 8.0 : 37.0
+                 } else {
+                     itemX = itemHorizontalSpace * CGFloat(i) + floor((itemHorizontalSpace - itemSize.width) / 2.0)
+                 }
+@@ -389,6 +389,7 @@
+     let dateTimeFormat: PresentationDateTimeFormat
+     let insets: UIEdgeInsets
+     let items: [Item]
++    let toggleHidden: (() -> Void)?
+     let currentPanelUpdated: (AnyHashable, ComponentTransition) -> Void
+     
+     init(
+@@ -397,6 +398,7 @@
+         dateTimeFormat: PresentationDateTimeFormat,
+         insets: UIEdgeInsets,
+         items: [Item],
++        toggleHidden: (() -> Void)? = nil,
+         currentPanelUpdated: @escaping (AnyHashable, ComponentTransition) -> Void
+     ) {
+         self.theme = theme
+@@ -404,6 +406,7 @@
+         self.dateTimeFormat = dateTimeFormat
+         self.insets = insets
+         self.items = items
++        self.toggleHidden = toggleHidden
+         self.currentPanelUpdated = currentPanelUpdated
+     }
+     
+@@ -431,6 +434,10 @@
+         private let topPanelBackgroundView: UIView
+         private let topPanelMergedBackgroundView: UIView
+         private let topPanelSeparatorLayer: SimpleLayer
++        private let privacyButton = UIButton(type: .system)
++        @objc private func togglePrivacy() {
++            self.component?.toggleHidden?()
++        }
+         private let header = ComponentView<Empty>()
+         
+         private var component: StarsTransactionsPanelContainerComponent?
+@@ -478,6 +485,13 @@
+                     return []
+                 }
+                 
++                var hit = self.hitTest(point, with: nil)
++                while let view = hit, view !== self {
++                    if view.gestureRecognizers?.contains(where: { $0 is ClassicStarsPan }) == true {
++                        return index == 0 ? [] : .right
++                    }
++                    hit = view.superview
++                }
+                 /*if strongSelf.tabsContainerNode.bounds.contains(strongSelf.view.convert(point, to: strongSelf.tabsContainerNode.view)) {
+                     return []
+                 }*/
+@@ -670,7 +684,19 @@
+             }
+             
+             let sideInset: CGFloat = 16.0 + component.insets.left
+-            let condensedPanelWidth: CGFloat = availableSize.width - sideInset * 2.0
++            let condensedPanelWidth: CGFloat = availableSize.width - sideInset * 2.0 - (component.toggleHidden == nil ? 0 : 32)
++            if component.toggleHidden != nil {
++                if privacyButton.superview == nil {
++                    self.addSubview(privacyButton)
++                    privacyButton.addTarget(self, action: #selector(self.togglePrivacy), for: .touchUpInside)
++                }
++                let active = self.currentId == AnyHashable("hidden")
++                let ru = component.strings.baseLanguageCode.hasPrefix("ru")
++                privacyButton.setImage(UIImage(systemName: active ? "eye.fill" : "eye.slash"), for: .normal)
++                privacyButton.tintColor = component.theme.list.itemAccentColor
++                privacyButton.accessibilityLabel = active ? (ru ? "К истории" : "Back to history") : (ru ? "Скрытые расходы" : "Hidden expenses")
++                privacyButton.frame = CGRect(x: topPanelFrame.maxX - 46, y: topPanelFrame.minY, width: 44, height: 44)
++            }
+             let headerSize = self.header.update(
+                 transition: transition,
+                 component: AnyComponent(StarsTransactionsHeaderComponent(
+@@ -678,7 +704,7 @@
+                     items: component.items.map { item -> StarsTransactionsHeaderComponent.Item in
+                         return StarsTransactionsHeaderComponent.Item(
+                             id: item.id,
+-                            title: item.title
++                            title: component.toggleHidden != nil && condensedPanelWidth < 270 && component.strings.baseLanguageCode.hasPrefix("ru") ? (["all": "Все", "incoming": "Приход", "outgoing": "Расход"][item.id.base as? String ?? ""] ?? item.title) : item.title
+                         )
+                     },
+                     activeIndex: currentIndex ?? 0,
+--- a/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsScreen.swift
++++ b/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsScreen.swift
+@@ -101,6 +101,7 @@
+     class View: UIView, UIScrollViewDelegate {
+         private let scrollView: ScrollViewImpl
+         
++        private var showHiddenExpenses = false
+         private var currentSelectedPanelId: AnyHashable?
+        
+         private let navigationBackgroundView: BlurredBackgroundView
+@@ -1081,44 +1082,58 @@
+                     self.outgoingTransactionsContext = outgoingTransactionsContext
+                 }
+                 
+-                panelItems.append(StarsTransactionsPanelContainerComponent.Item(
+-                    id: "all",
+-                    title: environment.strings.Stars_Intro_AllTransactions,
+-                    panel: AnyComponent(StarsTransactionsListPanelComponent(
+-                        context: component.context,
+-                        transactionsContext: allTransactionsContext,
+-                        isAccount: true,
+-                        action: { transaction in
+-                            component.openTransaction(transaction)
+-                        }
++                if self.showHiddenExpenses {
++                    panelItems.append(StarsTransactionsPanelContainerComponent.Item(
++                        id: "hidden",
++                        title: environment.strings.baseLanguageCode.hasPrefix("ru") ? "Скрытые расходы" : "Hidden expenses",
++                        panel: AnyComponent(StarsTransactionsListPanelComponent(
++                            context: component.context,
++                            transactionsContext: outgoingTransactionsContext,
++                            isAccount: true,
++                            hiddenOnly: true,
++                            action: { component.openTransaction($0) }
++                        ))
+                     ))
+-                ))
+-                
+-                panelItems.append(StarsTransactionsPanelContainerComponent.Item(
+-                    id: "incoming",
+-                    title: environment.strings.Stars_Intro_Incoming,
+-                    panel: AnyComponent(StarsTransactionsListPanelComponent(
+-                        context: component.context,
+-                        transactionsContext: incomingTransactionsContext,
+-                        isAccount: true,
+-                        action: { transaction in
+-                            component.openTransaction(transaction)
+-                        }
+-                    ))
+-                ))
+-                
+-                panelItems.append(StarsTransactionsPanelContainerComponent.Item(
+-                    id: "outgoing",
+-                    title: environment.strings.Stars_Intro_Outgoing,
+-                    panel: AnyComponent(StarsTransactionsListPanelComponent(
+-                        context: component.context,
+-                        transactionsContext: outgoingTransactionsContext,
+-                        isAccount: true,
+-                        action: { transaction in
+-                            component.openTransaction(transaction)
+-                        }
++                } else {
++                    panelItems.append(StarsTransactionsPanelContainerComponent.Item(
++                        id: "all",
++                        title: environment.strings.Stars_Intro_AllTransactions,
++                        panel: AnyComponent(StarsTransactionsListPanelComponent(
++                            context: component.context,
++                            transactionsContext: allTransactionsContext,
++                            isAccount: true,
++                            action: { transaction in
++                                component.openTransaction(transaction)
++                            }
++                        ))
++                    ))
++
++                    panelItems.append(StarsTransactionsPanelContainerComponent.Item(
++                        id: "incoming",
++                        title: environment.strings.Stars_Intro_Incoming,
++                        panel: AnyComponent(StarsTransactionsListPanelComponent(
++                            context: component.context,
++                            transactionsContext: incomingTransactionsContext,
++                            isAccount: true,
++                            action: { transaction in
++                                component.openTransaction(transaction)
++                            }
++                        ))
+                     ))
+-                ))
++
++                    panelItems.append(StarsTransactionsPanelContainerComponent.Item(
++                        id: "outgoing",
++                        title: environment.strings.Stars_Intro_Outgoing,
++                        panel: AnyComponent(StarsTransactionsListPanelComponent(
++                            context: component.context,
++                            transactionsContext: outgoingTransactionsContext,
++                            isAccount: true,
++                            action: { transaction in
++                                component.openTransaction(transaction)
++                            }
++                        ))
++                    ))
++                }
+             }
+             
+             var panelTransition = transition
+@@ -1138,6 +1153,11 @@
+                         dateTimeFormat: environment.dateTimeFormat,
+                         insets: UIEdgeInsets(top: 0.0, left: environment.safeInsets.left + panelContainerInset, bottom: bottomInset, right: environment.safeInsets.right + panelContainerInset),
+                         items: panelItems,
++                        toggleHidden: { [weak self] in
++                            guard let self else { return }
++                            self.showHiddenExpenses.toggle()
++                            self.state?.updated(transition: .immediate)
++                        },
+                         currentPanelUpdated: { [weak self] id, transition in
+                             guard let self else {
+                                 return
